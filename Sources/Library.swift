@@ -514,6 +514,9 @@ final class Library: ObservableObject {
         UserDefaults.standard.set(bookmark, forKey: Self.bookmarkKey)
         UserDefaults.standard.set(picked.path, forKey: Self.folderPathKey)
         defaultTracks = scanned
+        // A freshly picked folder is shown in full: earlier playlist-only
+        // removals belonged to the previous folder selection.
+        excludedPaths[Self.defaultPlaylistID] = nil
         // Point custom playlists at the originals we just scanned instead of
         // keeping private copies of the same files inside the app container.
         pruneDuplicatePlaylistCopies(against: scanned)
@@ -551,6 +554,7 @@ final class Library: ObservableObject {
         folderUnavailable = false
         UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
         UserDefaults.standard.removeObject(forKey: Self.folderPathKey)
+        excludedPaths[Self.defaultPlaylistID] = nil
         Self.removeLegacyTrash(in: defaultMusicDir)
         let target = defaultMusicDir
         let scanned = await Task.detached(priority: .userInitiated) {
