@@ -21,6 +21,7 @@ struct ProgressFramePreferenceKey: PreferenceKey {
 
 struct ContentView: View {
     @StateObject private var app = AppState()
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var coverFrame: CGRect = .zero
     @State private var progressFrame: CGRect = .zero
@@ -81,6 +82,9 @@ struct ContentView: View {
         }
         .onPreferenceChange(ProgressFramePreferenceKey.self) { rect in
             if dragOffset == 0 { progressFrame = rect }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { app.appBecameActive() }
         }
         // Every plain button in the app uses instant touch-down feedback;
         // specific controls above override this with their own scale/opacity.

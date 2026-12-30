@@ -17,6 +17,7 @@ struct MusicPageView: View {
     @State private var selected = Set<UUID>()
     @State private var confirmDelete = false
     @State private var showImporter = false
+    @State private var importError: String?
     @State private var showMenu = false
     @State private var sort: TrackSort = .index
     @State private var restoreTrackID: UUID?
@@ -123,19 +124,23 @@ struct MusicPageView: View {
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result, let playlistID {
-                app.library.importFiles(urls, into: playlistID)
+                app.library.importFiles(urls, into: playlistID) { message in
+                    if let message { importError = message }
+                }
             }
         }
-        .alert("Удалить выбранные треки?", isPresented: $confirmDelete) {
-            Button("Удалить", role: .destructive) {
+        .alert("Убрать выбранные треки из плейлиста?", isPresented: $confirmDelete) {
+            Button("Убрать", role: .destructive) {
                 let ids = selected
                 selected.removeAll()
                 selectionMode = false
-                app.deleteTracks(ids)
+                if let playlistID {
+                    app.deleteTracks(ids, from: playlistID)
+                }
             }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("Треки исчезнут из плеера, а их файлы будут удалены с устройства.")
+            Text("Треки исчезнут только из этого плейлиста. Файлы останутся на устройстве без изменений.")
         }
         .onChange(of: app.playlistTracks.map(\.id)) { ids in
             if selectionMode {
@@ -365,9 +370,20 @@ struct MusicPageView: View {
 
     private func trackRow(index: Int, track: Track, queue: [Track]) -> some View {
         let playing = app.current?.id == track.id
-        return HStack(spacing: 8) {
+        let picked = selectionMode && selected.contains(track.id)
+        return Button {
+            if selectionMode {
+                if track.source == .local {
+                    if selected.contains(track.id) { selected.remove(track.id) }
+                    else { selected.insert(track.id) }
+                }
+            } else {
+                app.play(track, queue: queue)
+            }
+        } label: {
+            HStack(spacing: 8) {
                 if selectionMode {
-                    Image(systemName: selected.contains(track.id) ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: picked ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 16))
                         .foregroundStyle(track.source == .local ? Theme.pink : Color.white.opacity(0.25))
                         .frame(width: 28)
@@ -397,6 +413,7 @@ struct MusicPageView: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 62)
+            .frame(maxWidth: .infinity)
             .background {
                 if playing {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -422,25 +439,20 @@ struct MusicPageView: View {
                 Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1)
             }
             .contentShape(Rectangle())
-            .modifier(TrackRowTapModifier {
-                if selectionMode {
-                    if track.source == .local {
-                        if selected.contains(track.id) { selected.remove(track.id) }
-                        else { selected.insert(track.id) }
-                    }
-                } else {
-                    app.play(track, queue: queue)
-                }
-            })
-            .contextMenu {
-                if track.source == .local {
-                    Button {
-                        restore(track)
-                    } label: {
-                        Label("Восстановить песню", systemImage: "waveform.badge.plus")
-                    }
+        }
+        // A plain Button never blocks the ScrollView's vertical pan (the old
+        // DragGesture on every row froze scrolling). The style gives instant
+        // press/selection feedback instead.
+        .buttonStyle(TrackRowButtonStyle(playing: playing, picked: picked))
+        .contextMenu {
+            if track.source == .local {
+                Button {
+                    restore(track)
+                } label: {
+                    Label("Восстановить песню", systemImage: "waveform.badge.plus")
                 }
             }
+        }
     }
 
     private func rowTitle(_ track: Track) -> String {
@@ -509,9 +521,11 @@ struct MusicPageView: View {
                 .font(.system(size: 16, weight: .semibold))
             Text(isApple
                  ? "Добавьте музыку в приложении «Музыка» — треки появятся здесь."
-                 : "Нажмите «+», чтобы добавить аудиофайлы, или выберите папку с загрузками (например, Yandex Browser) — плеер будет играть оригиналы прямо из неё.")
+                 : (app.library.isMusicFolderUnavailable
+                    ? "Сохранённая папка с музыкой сейчас недоступна. Выберите её заново — треки появятся здесь, файлы на устройстве не удаляются."
+                    : "Нажмите «+», чтобы добавить аудиофайлы, или выберите папку с загрузками (например, Yandex Browser) — плеер будет играть оригиналы прямо из неё."))
                 .font(.system(size: 12))
-                .foregroundStyle(Color(hex: 0x9A9A9A))
+                .foregroundStyle(app.library.isMusicFolderUnavailable ? Color.orange.opacity(0.9) : Color(hex: 0x9A9A9A))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 30)
             if !isApple {
@@ -532,7 +546,7 @@ struct MusicPageView: View {
         VStack(spacing: 0) {
             if selectionMode {
                 HStack {
-                    Button("Удалить (\(selected.count))") {
+                    Button("Убрать (\(selected.count))") {
                         confirmDelete = true
                     }
                     .disabled(selected.isEmpty)
@@ -640,6 +654,17 @@ struct MusicPageView: View {
                 radius: 24
             )
             .ignoresSafeArea(edges: .bottom)
+        }
+        .alert(
+            "Не удалось добавить файлы",
+            isPresented: Binding(
+                get: { importError != nil },
+                set: { if !$0 { importError = nil } }
+            )
+        ) {
+            Button("Понятно", role: .cancel) {}
+        } message: {
+            Text(importError ?? "")
         }
     }
 
@@ -805,33 +830,24 @@ private struct AppleStatsView: View {
     }
 }
 
-/// Row tap handling that never fires while the finger is scrolling or
-/// swiping. The drag is tracked in **global** screen coordinates: while a page
-/// swipe slides the whole row along under the finger, a local-space translation
-/// shrinks back towards zero (the row follows the touch), which made a swipe
-/// look like a tap. Global translation stays equal to the real finger travel,
-/// so a scroll or page drag fails the tap check instead of also playing.
-private struct TrackRowTapModifier: ViewModifier {
-    let action: () -> Void
-    @GestureState private var pressed = false
+/// Instant, non-blocking row feedback: a small press scale and tint flash on
+/// touch-down, plus an animated highlight when the row becomes the current
+/// track or is selected. Implemented as a ButtonStyle so it never competes
+/// with the ScrollView's scrolling gesture.
+private struct TrackRowButtonStyle: ButtonStyle {
+    var playing: Bool
+    var picked: Bool
 
-    func body(content: Content) -> some View {
-        content
-            .scaleEffect(pressed ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.08), value: pressed)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                    .updating($pressed) { value, state, _ in
-                        let dx = abs(value.translation.width)
-                        let dy = abs(value.translation.height)
-                        if dx < 8, dy < 8 { state = true }
-                    }
-                    .onEnded { value in
-                        let dx = abs(value.translation.width)
-                        let dy = abs(value.translation.height)
-                        guard dx < 8, dy < 8 else { return }
-                        action()
-                    }
-            )
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.975 : 1)
+            .opacity(configuration.isPressed ? 0.86 : 1)
+            .background {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Theme.pink.opacity(configuration.isPressed ? 0.09 : 0))
+                    .padding(.horizontal, 6)
+            }
+            .animation(.easeOut(duration: 0.09), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.22), value: playing || picked)
     }
 }

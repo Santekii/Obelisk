@@ -373,13 +373,13 @@ final class AppState: ObservableObject {
         rebuildAlbums()
     }
 
-    /// Deletes local tracks from the library and removes their audio files
-    /// from disk (no trash folder is kept: deleted songs must not linger as
-    /// duplicates inside the player's folder). Keeps the player's queue
-    /// consistent and never touches files of any other track.
-    func deleteTracks(_ ids: Set<UUID>) {
+    /// Removes local tracks from one playlist only. Audio files stay exactly
+    /// where they are on the device (never deleted or moved); the library
+    /// remembers them as hidden for that playlist so a rescan does not bring
+    /// them back. Keeps the player's queue consistent.
+    func deleteTracks(_ ids: Set<UUID>, from playlistID: UUID) {
         guard !ids.isEmpty else { return }
-        let removed = library.remove(ids: ids)
+        let removed = library.remove(ids: ids, from: playlistID)
         guard !removed.isEmpty else { return }
         let removedIDs = Set(removed.map { $0.id })
         player.dropTracks(removedIDs)
@@ -411,6 +411,12 @@ final class AppState: ObservableObject {
     func chooseMusicFolder(_ url: URL) async -> String? {
         let error = await library.chooseMusicFolder(url)
         if error == nil {
+            // The picked folder always becomes the Default playlist's source.
+            // Select it and show the music tab so the user immediately sees the
+            // external tracks instead of staying on an old playlist.
+            selection = .local(Library.defaultPlaylistID)
+            selectedAlbum = nil
+            if page != 1 { setPage(1) }
             let all = library.allLocalTracks
             player.syncWithLibrary(all)
             if let current = player.current, let updated = all.first(where: { $0.id == current.id }) {
@@ -423,6 +429,19 @@ final class AppState: ObservableObject {
 
     func resetMusicFolder() async {
         await library.resetMusicFolder()
+        let all = library.allLocalTracks
+        player.syncWithLibrary(all)
+        if let current = player.current, let updated = all.first(where: { $0.id == current.id }) {
+            player.updateMetadata(updated)
+        }
+        rebuildAlbums()
+    }
+
+    /// Gives a previously unreachable external folder another chance when the
+    /// app returns to the foreground (provider ready, scope restored, …).
+    func appBecameActive() {
+        let wasUnavailable = library.isMusicFolderUnavailable
+        guard library.revalidateMusicFolderIfNeeded(), wasUnavailable else { return }
         let all = library.allLocalTracks
         player.syncWithLibrary(all)
         if let current = player.current, let updated = all.first(where: { $0.id == current.id }) {
