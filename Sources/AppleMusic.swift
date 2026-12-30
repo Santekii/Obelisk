@@ -273,6 +273,13 @@ final class AppleMusicService: ObservableObject {
         pollQueue.async { player.currentPlaybackTime = value }
     }
 
+    /// Re-reads the real system player state (called when the app returns to
+    /// the foreground, so pauses/plays made in the iPhone player or Control
+    /// Center while the app was in the background are picked up immediately).
+    func refreshNowPlaying() {
+        syncNowPlaying()
+    }
+
     // MARK: - Sync
 
     /// Snapshot read on the background poll queue: every MPMusicPlayerController
@@ -460,8 +467,20 @@ final class AppleMusicService: ObservableObject {
             name: .MPMediaLibraryDidChange,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
         MPMediaLibrary.default().beginGeneratingLibraryChangeNotifications()
         player.beginGeneratingPlaybackNotifications()
+    }
+
+    @objc private func appDidBecomeActive() {
+        Task { @MainActor in
+            self.syncNowPlaying()
+        }
     }
 
     @objc private func nowPlayingChanged() {

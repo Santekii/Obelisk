@@ -38,8 +38,8 @@ private struct EQScreen: View {
             VStack(spacing: 0) {
                 header
 
-                // All 31 bands are stacked vertically and the page scrolls
-                // down through them, AIMP-style.
+                // Preamp, the AIMP-style drawable 31-band curve and output
+                // controls (scrolls only if the screen is too short for all).
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 12) {
                         preampSection
@@ -271,12 +271,13 @@ private struct EQScreen: View {
     }
 }
 
-// MARK: - 31-band bank
+// MARK: - 31-band AIMP-style drawable curve
 
-/// AIMP-style vertical equalizer: every band is a row with the frequency on
-/// the left, a horizontal gain slider in the middle and the current dB value
-/// on the right. All 31 rows live inside the page's vertical ScrollView, so
-/// the list scrolls down to reach the upper bands.
+/// AIMP-style 31-band equalizer: one solid graph ("canvas") with the whole
+/// 1/3-octave curve visible at once. Touch and drag across the graph to draw
+/// the curve: every band under the finger is set at once (and interpolated
+/// between touch samples), so shaping the sound is a single stroke instead of
+/// moving 31 separate sliders.
 struct EQBandBank: View {
     @ObservedObject var player: PlayerEngine
     @State private var activeBand: Int?
@@ -288,7 +289,7 @@ struct EQBandBank: View {
             let gain = index < player.eqGains.count ? player.eqGains[index] : 0
             return "\(labels[index]) Гц · \(Self.gainText(gain)) дБ"
         }
-        return "31 полоса · 1/3 октавы"
+        return "31 полоса · рисуйте кривую пальцем"
     }
 
     var body: some View {
@@ -320,17 +321,10 @@ struct EQBandBank: View {
                 .fill(Color.white.opacity(0.07))
                 .frame(height: 1)
 
-            VStack(spacing: 0) {
-                ForEach(0..<labels.count, id: \.self) { index in
-                    EQBandRow(
-                        player: player,
-                        index: index,
-                        label: labels[index],
-                        activeBand: $activeBand
-                    )
-                }
-            }
-            .padding(.vertical, 4)
+            EQCurveCanvas(player: player, activeBand: $activeBand)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 6)
+                .frame(height: 306)
         }
     }
 
@@ -340,113 +334,267 @@ struct EQBandBank: View {
     }
 }
 
-private struct EQBandRow: View {
+private struct PaintPoint {
+    var pos: Float
+    var gain: Float
+}
+
+private struct EQCurveCanvas: View {
     @ObservedObject var player: PlayerEngine
-    let index: Int
-    let label: String
     @Binding var activeBand: Int?
 
-    @State private var dragging = false
+    /// Last painted point in band-index space (0...30) and its gain.
+    @State private var lastPoint: PaintPoint?
 
-    private var gain: Float {
-        index < player.eqGains.count ? player.eqGains[index] : 0
-    }
+    private let bandCount = PlayerEngine.controlFrequencies.count
+    private let range: Float = 15
 
-    private var isActive: Bool { activeBand == index }
+    /// The labelled major bands (31 Hz, 63 Hz, 125 Hz, … 16 kHz) sit every
+    /// third band starting at index 2 of the 31-band grid.
+    private static let majorStart = 2
+    private static let majorEvery = 3
+
+    private static let dbLabels: [(value: Float, text: String)] = [
+        (15, "+15"), (10, "+10"), (5, "+5"), (0, "0"), (-5, "−5"), (-10, "−10"), (-15, "−15")
+    ]
+
+    /// One label per major octave band: 31, 63, 125 … 16k Hz, matching the
+    /// band indices `majorStart + k * majorEvery`.
+    private static let majorLabels: [String] = [
+        "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"
+    ]
 
     var body: some View {
-        let value = min(max(gain, -15), 15)
-        let norm = CGFloat((value + 15) / 30)
-        let active = abs(value) >= 0.05
+        GeometryReader { geo in
+            let plot = Self.plotRect(in: geo.size)
+            Canvas { context, canvasSize in
+                let rect = Self.plotRect(in: canvasSize)
+                draw(in: &context, size: canvasSize, plot: rect)
+            }
+            .contentShape(Rectangle())
+            // Drawing the curve must win over the page's vertical scroll
+            // gesture whenever the finger starts on the graph.
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .onChanged { value in
+                        paint(at: value.location, plot: plot)
+                    }
+                    .onEnded { value in
+                        paint(at: value.location, plot: plot)
+                        lastPoint = nil
+                    }
+            )
+        }
+    }
 
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(isActive ? Theme.pink : (active ? Color(hex: 0xE2E2E2) : Color(hex: 0xB4B4B4)))
-                .frame(width: 44, alignment: .trailing)
+    // MARK: Geometry
 
-            GeometryReader { geo in
-                let width = max(geo.size.width, 1)
-                let height = max(geo.size.height, 1)
-                let inset: CGFloat = 12
-                let usable = max(width - inset * 2, 1)
-                let centerX = inset + usable / 2
-                let knobX = inset + usable * norm
-                let knobSize: CGFloat = 18
+    private static func plotRect(in size: CGSize) -> CGRect {
+        let left: CGFloat = 34
+        let right: CGFloat = 12
+        let top: CGFloat = 12
+        let bottom: CGFloat = 24
+        return CGRect(
+            x: left,
+            y: top,
+            width: max(size.width - left - right, 1),
+            height: max(size.height - top - bottom, 1)
+        )
+    }
 
-                ZStack(alignment: .leading) {
-                    // Unfilled rail
-                    Capsule()
-                        .fill(Color.white.opacity(0.10))
-                        .frame(width: usable, height: 5)
-                        .offset(x: inset, y: (height - 5) / 2)
+    private static func xPosition(for index: Int, in plot: CGRect, count: Int) -> CGFloat {
+        guard count > 1 else { return plot.midX }
+        return plot.minX + plot.width * CGFloat(index) / CGFloat(count - 1)
+    }
 
-                    // 0 dB centre mark
-                    Rectangle()
-                        .fill(Color.white.opacity(0.20))
-                        .frame(width: 1, height: 18)
-                        .offset(x: centerX - 0.5, y: (height - 18) / 2)
+    private static func yPosition(for gain: Float, in plot: CGRect) -> CGFloat {
+        let clamped = min(max(CGFloat(gain), -15), 15)
+        return plot.midY - (clamped / 15) * (plot.height / 2)
+    }
 
-                    // Filled part from 0 dB to the knob
-                    Capsule()
-                        .fill(Theme.pink.opacity(isActive ? 1 : 0.78))
-                        .frame(width: max(1, abs(knobX - centerX)), height: 5)
-                        .offset(x: min(knobX, centerX), y: (height - 5) / 2)
+    private static func snappedGain(_ value: Float) -> Float {
+        min(max((value * 10).rounded() / 10, -15), 15)
+    }
 
-                    // Knob
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: knobSize, height: knobSize)
-                        .overlay(
-                            Circle().strokeBorder(
-                                Theme.pink.opacity(isActive ? 1 : 0.9),
-                                lineWidth: isActive ? 3 : 2
-                            )
-                        )
-                        .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
-                        .scaleEffect(dragging ? 1.18 : 1)
-                        .animation(.easeOut(duration: 0.12), value: dragging)
-                        .offset(x: knobX - knobSize / 2, y: (height - knobSize) / 2)
-                }
-                .frame(width: width, height: height)
-                .contentShape(Rectangle())
-                // Simultaneous so a vertical finger movement still scrolls
-                // the page; the gain only moves once horizontal intent wins.
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                        .onChanged { drag in
-                            if !dragging {
-                                guard abs(drag.translation.width) > abs(drag.translation.height) * 1.2,
-                                      abs(drag.translation.width) > 4 else { return }
-                                dragging = true
-                            }
-                            if activeBand != index { activeBand = index }
-                            let x = min(max(drag.location.x, inset), inset + usable)
-                            let n = (x - inset) / usable
-                            let snapped = (((Float(n) * 30 - 15) * 10).rounded()) / 10
-                            if abs(snapped - gain) > 0.001 {
-                                player.setGain(snapped, at: index)
-                            }
-                        }
-                        .onEnded { _ in dragging = false }
+    // MARK: Drawing
+
+    private func draw(in context: inout GraphicsContext, size: CGSize, plot: CGRect) {
+        let count = bandCount
+
+        // Graph background.
+        let panel = Path(roundedRect: plot.insetBy(dx: -2, dy: -2), cornerRadius: 12, style: .continuous)
+        context.fill(panel, with: .color(Color.black.opacity(0.26)))
+
+        // Horizontal dB grid and labels.
+        for step in Self.dbLabels {
+            let y = Self.yPosition(for: step.value, in: plot)
+            var line = Path()
+            line.move(to: CGPoint(x: plot.minX, y: y))
+            line.addLine(to: CGPoint(x: plot.maxX, y: y))
+            if step.value == 0 {
+                context.stroke(
+                    line,
+                    with: .color(Color.white.opacity(0.24)),
+                    style: StrokeStyle(lineWidth: 1, dash: [4, 4])
                 )
+            } else {
+                context.stroke(line, with: .color(Color.white.opacity(0.07)), lineWidth: 0.7)
             }
-            .frame(height: 38)
+            context.draw(
+                Text(step.text)
+                    .font(.system(size: 8.5, weight: step.value == 0 ? .semibold : .regular).monospacedDigit())
+                    .foregroundColor(step.value == 0 ? Color.white.opacity(0.62) : Color(hex: 0x8A8A8A)),
+                at: CGPoint(x: 15, y: y),
+                anchor: .center
+            )
+        }
 
-            Text(EQBandBank.gainText(gain))
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(active ? Theme.pink : Color(hex: 0x8F8F8F))
-                .frame(width: 48, alignment: .leading)
+        // Vertical guides for the labelled major bands.
+        for index in stride(from: Self.majorStart, to: count, by: Self.majorEvery) {
+            let x = Self.xPosition(for: index, in: plot, count: count)
+            var line = Path()
+            line.move(to: CGPoint(x: x, y: plot.minY))
+            line.addLine(to: CGPoint(x: x, y: plot.maxY))
+            context.stroke(line, with: .color(Color.white.opacity(0.055)), lineWidth: 0.7)
         }
-        .padding(.horizontal, 10)
-        .frame(height: 44)
-        .background {
+
+        let gains: [Float] = (0..<count).map { index in
+            index < player.eqGains.count ? player.eqGains[index] : 0
+        }
+        let points: [CGPoint] = (0..<count).map { index in
+            CGPoint(
+                x: Self.xPosition(for: index, in: plot, count: count),
+                y: Self.yPosition(for: gains[index], in: plot)
+            )
+        }
+        guard let first = points.first else { return }
+
+        // Smooth curve passing through all 31 band points (Catmull-Rom).
+        var curve = Path()
+        curve.move(to: first)
+        if points.count > 2 {
+            for index in 0..<(points.count - 1) {
+                let p0 = points[max(index - 1, 0)]
+                let p1 = points[index]
+                let p2 = points[index + 1]
+                let p3 = points[min(index + 2, points.count - 1)]
+                let control1 = CGPoint(
+                    x: p1.x + (p2.x - p0.x) / 6,
+                    y: p1.y + (p2.y - p0.y) / 6
+                )
+                let control2 = CGPoint(
+                    x: p2.x - (p3.x - p1.x) / 6,
+                    y: p2.y - (p3.y - p1.y) / 6
+                )
+                curve.addCurve(to: p2, control1: control1, control2: control2)
+            }
+        } else if points.count == 2, let last = points.last {
+            curve.addLine(to: last)
+        }
+
+        // Filled area under the curve.
+        var area = curve
+        area.addLine(to: CGPoint(x: plot.maxX, y: plot.maxY))
+        area.addLine(to: CGPoint(x: plot.minX, y: plot.maxY))
+        area.closeSubpath()
+        context.fill(
+            area,
+            with: .linearGradient(
+                Gradient(colors: [Theme.pink.opacity(0.34), Theme.pink.opacity(0.04)]),
+                startPoint: CGPoint(x: plot.midX, y: plot.minY),
+                endPoint: CGPoint(x: plot.midX, y: plot.maxY)
+            )
+        )
+
+        // Soft glow + main stroke.
+        context.stroke(
+            curve,
+            with: .color(Theme.pink.opacity(0.32)),
+            style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+        )
+        context.stroke(
+            curve,
+            with: .color(Theme.pink),
+            style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+        )
+
+        // Band nodes.
+        for index in points.indices {
+            let point = points[index]
+            let isActive = activeBand == index
+            let radius: CGFloat = isActive ? 5.2 : 2.4
+            let rect = CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
+            let dot = Path(ellipseIn: rect)
             if isActive {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.055))
-                    .padding(.horizontal, 6)
+                context.fill(dot, with: .color(Color.white))
+                context.stroke(dot, with: .color(Theme.pink), lineWidth: 2)
+            } else {
+                context.fill(dot, with: .color(Theme.pink))
             }
         }
+
+        // Frequency labels under the labelled major bands.
+        for (offset, label) in Self.majorLabels.enumerated() {
+            let index = Self.majorStart + offset * Self.majorEvery
+            guard index < count else { break }
+            let x = Self.xPosition(for: index, in: plot, count: count)
+            context.draw(
+                Text(label)
+                    .font(.system(size: 8.5, weight: .medium).monospacedDigit())
+                    .foregroundColor(activeBand == index ? Theme.pink : Color(hex: 0x8E8E8E)),
+                at: CGPoint(x: x, y: size.height - 10),
+                anchor: .center
+            )
+        }
+    }
+
+    // MARK: Drawing gesture
+
+    /// Converts a touch position to a gain and paints every band between the
+    /// previous and the current touch sample, so fast strokes never leave gaps.
+    private func paint(at location: CGPoint, plot: CGRect) {
+        let count = bandCount
+        guard count > 1 else { return }
+        let x = min(max(location.x, plot.minX), plot.maxX)
+        let y = min(max(location.y, plot.minY), plot.maxY)
+        let pos = Float((x - plot.minX) / max(plot.width, 1)) * Float(count - 1)
+        let normalizedY = Float((y - plot.minY) / max(plot.height, 1))
+        let gain = Self.snappedGain((0.5 - normalizedY) * 2 * range)
+
+        var gains = player.eqGains
+        if gains.count != count {
+            gains = Array(repeating: 0, count: count)
+        }
+        var targets: [Int: Float] = [:]
+
+        if let last = lastPoint {
+            let a = min(last.pos, pos)
+            let b = max(last.pos, pos)
+            let lowIndex = max(0, Int((a - 0.0001).rounded(.up)))
+            let highIndex = min(count - 1, Int((b + 0.0001).rounded(.down)))
+            if lowIndex <= highIndex {
+                let denom = pos - last.pos
+                for index in lowIndex...highIndex {
+                    let t: Float = abs(denom) > 0.0001 ? (Float(index) - last.pos) / denom : 1
+                    let clampedT = min(max(t, 0), 1)
+                    targets[index] = Self.snappedGain(last.gain + (gain - last.gain) * clampedT)
+                }
+            }
+        }
+
+        let nearest = max(0, min(count - 1, Int(pos.rounded())))
+        targets[nearest] = gain
+
+        var changed = false
+        for (index, value) in targets where gains.indices.contains(index) {
+            if abs(gains[index] - value) > 0.001 {
+                gains[index] = value
+                changed = true
+            }
+        }
+        if activeBand != nearest { activeBand = nearest }
+        if changed { player.setGains(gains) }
+        lastPoint = PaintPoint(pos: pos, gain: gain)
     }
 }
 

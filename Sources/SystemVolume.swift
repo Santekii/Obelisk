@@ -27,6 +27,9 @@ final class SystemVolumeController: NSObject {
     private var sliderObserver: NSKeyValueObservation?
     private weak var observedSlider: UISlider?
     private var pollTimer: Timer?
+    /// Timestamp of the last set() from the app (cover swipe). For a short
+    /// moment the written target is fresher than the system session reading.
+    private var lastLocalSetAt = Date.distantPast
 
     private var slider: UISlider? {
         if let direct = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
@@ -35,22 +38,34 @@ final class SystemVolumeController: NSObject {
         return Self.findSlider(in: volumeView)
     }
 
-    /// System volume as reported by the system volume slider (reliable for
-    /// hardware buttons and Control Center), falling back to AVAudioSession.
+    /// System volume reconciled from the hidden MPVolumeView slider and
+    /// AVAudioSession. The slider gives smooth values for our own swipes and
+    /// hardware buttons; at the zero boundary the session reading is
+    /// authoritative, so a stale hidden slider can never hide volume 0 (or a
+    /// volume restored from Control Center / hardware buttons).
     private func resolvedVolume() -> Float {
-        if let slider { return slider.value }
-        return AVAudioSession.sharedInstance().outputVolume
+        let session = min(max(AVAudioSession.sharedInstance().outputVolume, 0), 1)
+        guard let slider else { return session }
+        if Date().timeIntervalSince(lastLocalSetAt) < 0.3 {
+            return value
+        }
+        let sliderValue = min(max(slider.value, 0), 1)
+        if session <= 0.001 { return 0 }
+        if sliderValue <= 0.001 { return session }
+        return sliderValue
     }
 
     private func observeSliderIfNeeded() {
         guard let slider else { return }
         if observedSlider !== slider {
             observedSlider = slider
-            sliderObserver = slider.observe(\.value, options: [.new]) { [weak self] _, change in
-                guard let next = change.newValue else { return }
-                DispatchQueue.main.async { self?.update(next) }
+            sliderObserver = slider.observe(\.value, options: [.new]) { [weak self] _, _ in
+                // Reconcile through resolvedVolume() instead of trusting the
+                // raw slider value: the session reading must be able to veto
+                // a stale non-zero slider while the device is actually muted.
+                DispatchQueue.main.async { self?.refreshVolume() }
             }
-            update(slider.value)
+            update(resolvedVolume())
         }
     }
 
@@ -78,13 +93,12 @@ final class SystemVolumeController: NSObject {
         volumeView.isUserInteractionEnabled = true
         value = min(max(AVAudioSession.sharedInstance().outputVolume, 0), 1)
 
-        observer = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
-            guard let next = change.newValue else { return }
+        observer = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
-                guard let self else { return }
-                // The MPVolumeView slider is the primary source; the session
-                // reading is only a fallback when the slider is unavailable.
-                if self.slider == nil { self.update(next) }
+                // Both sources are reconciled together: the session reading
+                // catches Control Center / hardware changes even when the
+                // hidden MPVolumeView slider updates late or not at all.
+                self?.refreshVolume()
             }
         }
 
@@ -113,7 +127,9 @@ final class SystemVolumeController: NSObject {
 
     @objc private func refreshVolume() {
         observeSliderIfNeeded()
-        update(resolvedVolume())
+        let current = resolvedVolume()
+        update(current)
+        onTick?(current)
     }
 
     private func update(_ next: Float) {
@@ -125,6 +141,7 @@ final class SystemVolumeController: NSObject {
 
     func set(_ next: Float) {
         let clamped = min(max(next, 0), 1)
+        lastLocalSetAt = Date()
         value = clamped
         onChange?(clamped)
         apply(clamped, attempt: 0)

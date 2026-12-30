@@ -55,16 +55,16 @@ struct TempoPitchView: View {
                         value: Binding(
                             get: { Double(rate) },
                             set: { newValue in
-                                rate = Float(newValue)
+                                rate = min(max((Float(newValue) / 0.05).rounded() * 0.05, 0.5), 2.0)
                                 if available { app.player.setRate(rate) }
                             }
                         ),
                         range: 0.5...2.0,
-                        step: 0.01,
+                        step: 0.05,
                         leading: "x0,5",
                         trailing: "x2",
-                        minus: { changeRate(-0.5) },
-                        plus: { changeRate(0.5) }
+                        minus: { changeRate(-0.05) },
+                        plus: { changeRate(0.05) }
                     )
                 }
                 .opacity(available ? 1 : 0.35)
@@ -105,7 +105,11 @@ struct TempoPitchView: View {
             initialPitch = app.player.pitchSemitones
             initialRate = app.player.rate
             pitch = min(max(initialPitch, -15), 15)
-            rate = min(max(initialRate, 0.5), 2.0)
+            let snapped = min(max((initialRate / 0.05).rounded() * 0.05, 0.5), 2.0)
+            rate = snapped
+            if available, abs(snapped - initialRate) > 0.001 {
+                app.player.setRate(snapped)
+            }
         }
     }
 
@@ -116,8 +120,9 @@ struct TempoPitchView: View {
     }
 
     private func changeRate(_ delta: Float) {
+        // Speed changes in 0.05 steps (x0,50, x0,55, …, x1,00, … x2,00).
         let next = min(max(rate + delta, 0.5), 2.0)
-        rate = (next * 100).rounded() / 100
+        rate = min(max((next / 0.05).rounded() * 0.05, 0.5), 2.0)
         if available { app.player.setRate(rate) }
     }
 

@@ -57,7 +57,18 @@ final class AppState: ObservableObject {
         if defaults.object(forKey: "pauseOnZeroVolume") == nil { return true }
         return defaults.bool(forKey: "pauseOnZeroVolume")
     }() {
-        didSet { UserDefaults.standard.set(pauseOnZeroVolume, forKey: "pauseOnZeroVolume") }
+        didSet {
+            UserDefaults.standard.set(pauseOnZeroVolume, forKey: "pauseOnZeroVolume")
+            if pauseOnZeroVolume {
+                // Turning the option on while the device is already silent and
+                // something is playing must take effect immediately.
+                handleSystemVolume(SystemVolumeController.shared.value)
+            } else if pausedByZero {
+                // Turning the option off gives back the playback it paused.
+                pausedByZero = false
+                resumePlayback()
+            }
+        }
     }
 
     @Published var promax: Bool = UserDefaults.standard.object(forKey: "promax") as? Bool ?? true {
@@ -73,6 +84,9 @@ final class AppState: ObservableObject {
 
     private var bag = Set<AnyCancellable>()
     private var pausedByZero = false
+    /// True while `pauseForZero()` is issuing the pause itself, so the
+    /// resulting isPlaying transition is not treated as a manual pause.
+    private var zeroPauseInProgress = false
 
     init() {
         player = PlayerEngine()
@@ -158,32 +172,67 @@ final class AppState: ObservableObject {
             self?.handleSystemVolume(volume)
         }
 
+        // Watch the real engines directly so transport changes made from the
+        // iPhone player (lock screen, Control Center, headphone buttons, the
+        // Music app) stay reconciled with the zero-volume gate and the in-app
+        // panel.
+        player.$isPlaying
+            .removeDuplicates()
+            .sink { [weak self] playing in
+                self?.enginePlaybackChanged(playing, from: .local)
+            }
+            .store(in: &bag)
+        apple.$isPlaying
+            .removeDuplicates()
+            .sink { [weak self] playing in
+                self?.enginePlaybackChanged(playing, from: .appleMusic)
+            }
+            .store(in: &bag)
+
         rebuildAlbums()
     }
 
     // MARK: - System volume
 
+    /// Single gate that keeps "Старт-стоп при звуке", the iPhone system player
+    /// (lock screen / Control Center / Apple Music) and the in-app transport
+    /// panel in sync:
+    /// - volume is 0 while audio plays → pause and remember zero volume caused it;
+    /// - volume rises above 0 while it was paused by zero → resume what was stopped;
+    /// - any manual pause / track change / song choice cancels the pending
+    ///   automatic resume so the app never starts playing behind the user's back.
     private func handleSystemVolume(_ volume: Float) {
-        guard pauseOnZeroVolume else {
-            pausedByZero = false
+        if !pauseOnZeroVolume {
+            if pausedByZero {
+                pausedByZero = false
+                resumePlayback()
+            }
             return
         }
         if volume <= 0.001 {
-            // Output volume is zero: stop playback, once.
-            guard isPlaying, !pausedByZero else { return }
-            pausedByZero = true
-            pausePlayback()
+            // Output volume is zero: halt playback (including a freshly
+            // started track or a newly skipped track) until sound returns.
+            if isPlaying {
+                pausedByZero = true
+                pauseForZero()
+            }
         } else if pausedByZero {
-            // Volume came back above zero: resume exactly what was stopped.
+            // Volume came back above zero: resume exactly what was stopped,
+            // unless the user paused or took over in the meantime.
             pausedByZero = false
             resumePlayback()
         }
     }
 
-    private func pausePlayback() {
+    /// Pauses the active engine because of zero volume. The flag prevents the
+    /// resulting isPlaying=false transition from being mistaken for a manual
+    /// pause (which would cancel the automatic resume).
+    private func pauseForZero() {
+        zeroPauseInProgress = true
+        defer { zeroPauseInProgress = false }
         if source == .local {
             if player.isPlaying { player.pause() }
-        } else if apple.isPlaying {
+        } else if apple.isPlaying || apple.starting {
             apple.pause()
         }
     }
@@ -191,8 +240,34 @@ final class AppState: ObservableObject {
     private func resumePlayback() {
         if source == .local {
             if !player.isPlaying { player.resume() }
-        } else if !apple.isPlaying {
+        } else if !apple.isPlaying, !apple.starting, apple.nowPlaying != nil {
             apple.resume()
+        }
+    }
+
+    /// Reconciles transport changes coming from outside the in-app panel.
+    /// A manual pause cancels the pending zero resume; playback starting while
+    /// the device is silent is gated immediately.
+    private func enginePlaybackChanged(_ playing: Bool, from engine: TrackSource) {
+        guard engine == source else { return }
+        if !playing {
+            if pausedByZero && !zeroPauseInProgress {
+                pausedByZero = false
+            }
+            return
+        }
+        if pauseOnZeroVolume, SystemVolumeController.shared.value <= 0.001 {
+            enforceZeroVolumeSoon()
+        }
+    }
+
+    /// Runs the zero-volume gate on the next runloop turn. Needed right after
+    /// a transport call mutates @Published isPlaying (calling pause() inside
+    /// the willSet of isPlaying would still read the old value).
+    private func enforceZeroVolumeSoon() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.handleSystemVolume(SystemVolumeController.shared.value)
         }
     }
 
@@ -238,6 +313,7 @@ final class AppState: ObservableObject {
                 : queue
             player.play(track, queue: filtered.isEmpty ? [track] : filtered)
         }
+        enforceZeroVolumeSoon()
     }
 
     private func rawTogglePlayPause() {
@@ -249,8 +325,11 @@ final class AppState: ObservableObject {
     }
 
     func togglePlayPause() {
+        // Apple Music is still handing the queue to the system player.
+        if source == .appleMusic, apple.starting { return }
         pausedByZero = false
         rawTogglePlayPause()
+        enforceZeroVolumeSoon()
     }
 
     /// Cycles Normal → Repeat all → Repeat one for both engines. The repeat
@@ -268,21 +347,24 @@ final class AppState: ObservableObject {
     }
 
     func next() {
-        pausedByZero = false
+        // Keep `pausedByZero`: skipping while paused by zero stays paused (or
+        // is paused again immediately if the engine starts the next track),
+        // and raising the volume then resumes the new track.
         if source == .local {
             player.next()
         } else {
             apple.next()
         }
+        enforceZeroVolumeSoon()
     }
 
     func previous() {
-        pausedByZero = false
         if source == .local {
             player.previous()
         } else {
             apple.previous()
         }
+        enforceZeroVolumeSoon()
     }
 
     func seek(to time: TimeInterval) {
@@ -438,16 +520,21 @@ final class AppState: ObservableObject {
     }
 
     /// Gives a previously unreachable external folder another chance when the
-    /// app returns to the foreground (provider ready, scope restored, …).
+    /// app returns to the foreground (provider ready, scope restored, …) and
+    /// re-syncs the volume gate + iPhone player state with what happened while
+    /// the app was in the background or another app was playing.
     func appBecameActive() {
         let wasUnavailable = library.isMusicFolderUnavailable
-        guard library.revalidateMusicFolderIfNeeded(), wasUnavailable else { return }
-        let all = library.allLocalTracks
-        player.syncWithLibrary(all)
-        if let current = player.current, let updated = all.first(where: { $0.id == current.id }) {
-            player.updateMetadata(updated)
+        if library.revalidateMusicFolderIfNeeded(), wasUnavailable {
+            let all = library.allLocalTracks
+            player.syncWithLibrary(all)
+            if let current = player.current, let updated = all.first(where: { $0.id == current.id }) {
+                player.updateMetadata(updated)
+            }
+            rebuildAlbums()
         }
-        rebuildAlbums()
+        handleSystemVolume(SystemVolumeController.shared.value)
+        apple.refreshNowPlaying()
     }
 
     /// Selecting a playlist changes the page behind the drawer but leaves the
